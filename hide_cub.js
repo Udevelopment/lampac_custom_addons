@@ -1,29 +1,53 @@
-/* Скрывает аккаунт CUB в интерфейсе Lampa (только вид, логику не трогает) */
-(function(){
-'use strict';
-var SEL=[
-  '.open--profile',
-  '.head__action.open--profile',
-  '.settings-folder[data-component="account"]',
-  '.settings-folder[data-component="cub"]',
-  '.menu__item[data-action="cub"]',
-  '[data-component="account"]'
-];
-function apply(){
-  try{
-    var st=document.getElementById('hide_cub_css');
-    if(!st){st=document.createElement('style');st.id='hide_cub_css';document.head.appendChild(st)}
-    st.textContent=SEL.join(',')+'{display:none!important}';
-    // элементы, найденные по тексту (на случай других классов)
-    document.querySelectorAll('.settings-folder__name,.menu__text').forEach(function(n){
-      var t=(n.textContent||'').trim().toLowerCase();
-      if(t==='cub'||t==='аккаунт'||t==='cub аккаунт'||t==='account'){
-        var p=n.closest('.settings-folder,.menu__item');if(p)p.style.display='none';
-      }
+/* Скрывает CUB и исключает скрытые пункты из навигации Lampa. */
+(function () {
+  'use strict';
+  var selectors = '.open--profile,.settings-folder[data-component="account"],.settings-folder[data-component="cub"],.menu__item[data-action="cub"]';
+  var names = { 'cub': true, 'аккаунт': true, 'cub аккаунт': true, 'account': true };
+
+  function hide(element) {
+    if (!element) return;
+    element.style.display = 'none';
+    element.classList.remove('selector');
+  }
+
+  function apply(root) {
+    if (!root || !root.querySelectorAll) return;
+    if (root.matches && root.matches(selectors)) hide(root);
+    Array.prototype.forEach.call(root.querySelectorAll(selectors), hide);
+    if (root.matches && root.matches('.settings-folder__name,.menu__text')) hideByName(root);
+    Array.prototype.forEach.call(root.querySelectorAll('.settings-folder__name,.menu__text'), hideByName);
+  }
+
+  function hideByName(node) {
+    var name = (node.textContent || '').trim().toLowerCase();
+    if (names[name]) hide(node.closest('.settings-folder,.menu__item'));
+  }
+
+  var style = document.getElementById('hide_cub_css');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'hide_cub_css';
+    style.textContent = selectors + '{display:none!important}';
+    document.head.appendChild(style);
+  }
+
+  // Событие приходит до создания коллекции навигации настроек.
+  if (window.Lampa && Lampa.Settings && Lampa.Settings.listener) {
+    Lampa.Settings.listener.follow('open', function (event) {
+      var body = event.body;
+      apply(body && body.jquery ? body[0] : body);
     });
-  }catch(e){console.log('[hide_cub]',e)}
-}
-apply();
-try{new MutationObserver(function(){apply()}).observe(document.body,{childList:true,subtree:true})}catch(e){}
-console.log('[hide_cub] loaded');
+  }
+
+  apply(document);
+  if (document.body && window.MutationObserver) {
+    new MutationObserver(function (mutations) {
+      mutations.forEach(function (mutation) {
+        Array.prototype.forEach.call(mutation.addedNodes, function (node) {
+          if (node.nodeType === 1) apply(node);
+        });
+      });
+    }).observe(document.body, { childList: true, subtree: true });
+  }
 })();
+
