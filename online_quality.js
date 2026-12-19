@@ -2,7 +2,7 @@
 (function () {
     'use strict';
     if (window.__lampacOnlineQuality) return;
-    window.__lampacOnlineQuality = true;
+    window.__lampacOnlineQuality = 2;
 
     function height(label) {
         var size = label.match(/\d{3,5}\s*[xх×]\s*(\d{3,4})/i);
@@ -30,7 +30,7 @@
             var label = value.label || key;
             items.push({
                 title: /^\d+$/.test(label) ? label + 'p' : String(label),
-                link: url, pixels: height(String(key)) || height(String(label)),
+                key: key, link: url, pixels: height(String(key)) || height(String(label)),
                 order: items.length
             });
         });
@@ -51,7 +51,24 @@
         return result;
     }
 
+    function inApp(app) {
+        var platform = app.Platform && app.Platform.get ? app.Platform.get() : app.Storage.get('platform', '');
+        return ['android', 'webos', 'tizen', 'netcast', 'orsay', 'philips',
+            'apple_tv', 'nw', 'electron'].indexOf(platform) !== -1;
+    }
+
+    // Both Lampac and Player.play apply the global default before 'start'.
+    // Keep the full set outside their default-selection loop for this launch only.
+    function restoreQuality(data) {
+        if (!data || !data.__lampacChoices) return;
+        data.quality = data.__lampacChoices;
+        delete data.__lampacChoices;
+        var panel = Lampa.PlayerPanel;
+        if (panel && panel.quality) panel.quality(data.quality, data.url);
+    }
+
     function install(object) {
+        if (!inApp(Lampa)) return;
         var slide = object && object.activity;
         var comp = slide && slide.component;
         if (!comp || object.component !== 'lampac' || comp.__qualityMenu ||
@@ -98,13 +115,15 @@
                         if (!restore()) return;
                         var selected = copy(stream), details = copy(meta);
                         selected.url = item.link;
-                        // Lampac and Player both apply their default to multi-quality maps.
-                        // Restrict only this playback; the original card retains all options.
-                        var one = {};
-                        one[item.title] = item.link;
-                        details.quality = one;
+                        var all = {};
+                        items.forEach(function (choice) {
+                            all[choice.key] = choice.link.split(' or ')[0].trim();
+                        });
+                        var launch = {};
+                        Object.defineProperty(launch, '__lampacChoices', {value: all});
+                        details.quality = launch;
                         var original = file.qualitys;
-                        file.qualitys = one;
+                        file.qualitys = launch;
                         try { done(selected, details); }
                         finally { file.qualitys = original; }
                     }
@@ -115,7 +134,16 @@
 
     function init() {
         var app = window.Lampa;
-        if (!app || !app.Listener || !app.Activity || !app.Select) return setTimeout(init, 300);
+        if (!app || !app.Listener || !app.Activity || !app.Select || !app.Player || !app.Player.listener || !app.Storage) return setTimeout(init, 300);
+        app.Player.listener.follow('start', restoreQuality);
+        app.Player.listener.follow('create', function (e) {
+            var data = e && e.data;
+            if (!data || !data.quality || !data.quality.__lampacChoices) return;
+            Object.defineProperty(data, '__lampacChoices', {value: data.quality.__lampacChoices, configurable: true});
+            (data.playlist || []).forEach(function (entry) {
+                if (entry !== data && entry.quality === data.quality) entry.quality = data.quality.__lampacChoices;
+            });
+        });
         app.Listener.follow('activity', function (e) {
             if (e && (e.type === 'init' || e.type === 'create')) install(e.object);
         });
