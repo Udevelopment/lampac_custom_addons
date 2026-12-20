@@ -2,7 +2,7 @@
 (function () {
     'use strict';
     if (window.__lampacPluginsSync) return;
-    window.__lampacPluginsSync = 1;
+    window.__lampacPluginsSync = 2;
 
     var self = 'plugins_sync', started = false, tries = 0;
     var builtin = /^(?:dlna|tracks|transcoding|tmdbproxy|cubproxy|online|watchtogether|catalog|dorama|sisi|startpage|sync|timecode|bookmark|ts|backup|lampainit|privateinit|deny|on|telegram_auth_gate)$/i;
@@ -49,7 +49,7 @@
         list.forEach(function (p) {
             if (!p || typeof p.url !== 'string' || !p.url || +p.status !== 1) throw Error('invalid entry');
             var id = family(p.url);
-            if (id === self) { marker++; return; }
+            if (id === self) { marker++; desired[id] = p; return; }
             if (!id || protectedEntry(p)) return;
             if (!/^https?:\/\/[^\s]+$/i.test(p.url) || (desired[id] && desired[id].url !== p.url))
                 throw Error('ambiguous entry');
@@ -82,11 +82,30 @@
                     return;
                 }
                 if (protectedEntry(p)) { conflict = true; return; }
-                if (p.url === remote.url) { found = true; return; }
+                if (p.url === remote.url) {
+                    found = true;
+                    // Registry objects are shared with Lampa. Copy before staging a change.
+                    var fields = ['name', 'author'], updated;
+                    fields.forEach(function (field) {
+                        var value = remote[field];
+                        if (typeof value !== 'string' || !value.trim() || value === p[field]) return;
+                        if (!updated) {
+                            updated = {};
+                            Object.keys(p).forEach(function (k) { updated[k] = p[k]; });
+                        }
+                        updated[field] = value;
+                    });
+                    if (updated) {
+                        next[index] = updated;
+                        changed = true;
+                    }
+                    return;
+                }
                 // On first migration only adopt known legacy links from this repository.
                 if (previous < 0 && (p.url === old[id] || (repo(p.url) && repo(remote.url)))) previous = index;
                 else conflict = true;
             });
+            if (id === self) return;
             if (found) {
                 owned[id] = remote.url;
                 if (previous >= 0 && next[previous].url === old[id]) {
