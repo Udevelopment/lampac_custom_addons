@@ -1,0 +1,225 @@
+/* Additional Continue for Lampac Online. */
+(function () {
+    'use strict';
+    if (window.__additionalContinue) return;
+    window.__additionalContinue = 1;
+    var app, pending;
+
+    function seasonNumber(item) {
+        var match = String(item.text || '').match(/(?:season|сезон)\s*№?\s*(\d+)|(\d+)\s*(?:сезон|season)|^\s*(\d+)\s*$/i);
+        if (item.season) return +item.season;
+        if (item.type === 'season' && +item.id > 0) return +item.id;
+        if (match) return +(match[1] || match[2] || match[3]);
+        match = String(item.url || '').match(/[?&](?:s|season)=(\d+)/i);
+        return match ? +match[1] : 0;
+    }
+
+    function install(obj) {
+        var slide = obj && obj.activity, c = slide && slide.component;
+        if (!c || obj.component !== 'lampac' || !obj.movie || c.__continueInstalled ||
+            !c.watched || !c.getEpisodes || !c.draw || !c.parseJsonDate || !c.render) return;
+        c.__continueInstalled = true;
+        var key = (obj.movie.name ? 'tv:' : 'movie:') + (obj.movie.id || obj.movie.original_name || obj.movie.original_title);
+        var rows = [], button, generation = 0, firstSeason = true, source, requested, lastRow;
+        var watched = c.watched, parse = c.parseJsonDate, draw = c.draw, episodes = c.getEpisodes;
+        var initialize = c.initialize, start = c.start, reset = c.reset, update = c.updateWatched, destroy = c.destroy;
+        var target = pending && pending.key === key && pending.until > Date.now() ? pending.history : null;
+        pending = null;
+
+        function live() {
+            var a = app.Activity.active();
+            return !c.destroyed && a && a.activity === slide;
+        }
+        function history() { return target || watched.call(c); }
+        function activeSource() {
+            return obj.balanser || app.Storage.get('active_balanser', '') || obj.lampac_custom_select;
+        }
+        function same(row, h) {
+            var f = row.file;
+            if (h.episode) return row.number === +h.episode && (!h.season || +f.season === +h.season);
+            return !f.episode && (f.voice_name === h.voice_name || f.text === h.voice_name ||
+                f.translate === h.voice_name || (f.voice_name || f.text || '').slice(0,30) + '...' === h.voice_name);
+        }
+        function find(h) {
+            if (!h) return null;
+            for (var i = 0; i < rows.length; i++) if (same(rows[i], h)) return rows[i];
+            if (!h.episode && rows.length === 1 && !rows[0].file.episode) return rows[0];
+        }
+        function focus(el) {
+            if (el && live() && app.Controller.enabled().name === 'content')
+                app.Controller.collectionFocus(el, c.render());
+        }
+        function play(row) {
+            if (!live() || !row || !c.render()[0].contains(row.node)) return;
+            focus(row.node);
+            window.$(row.node).trigger('hover:enter');
+        }
+        function unavailable() {
+            target = null;
+            app.Noty.show('Этот источник, перевод или серия сейчас недоступны');
+        }
+        function resume() {
+            var h = watched.call(c);
+            if (!h || !live() || target) return;
+            var row = find(h);
+            var choice = c.getChoice();
+            var wrongVoice = h.episode && choice.voice_name && h.voice_name &&
+                choice.voice_name !== h.voice_name && choice.voice_name.slice(0,30) + '...' !== h.voice_name;
+            if (row && (!h.balanser || source === h.balanser) && !wrongVoice) return play(row);
+            if (!h.balanser || (obj.balanser && obj.balanser !== h.balanser)) return unavailable();
+            pending = {key: key, history: h, until: Date.now() + 30000};
+            app.Activity.replace({lampac_custom_select: h.balanser, lampac_auto_select: ''});
+        }
+
+        function pin() {
+            var root = c.render(), head = root.find('.explorer__files-head').first();
+            var h = watched.call(c);
+            if (!head.length) return;
+            root.find('.online-prestige-watched').not('.additional-continue').remove();
+            if (!h || (!h.balanser && !h.episode && !h.voice_name)) return;
+            if (!button || !head[0].contains(button[0])) {
+                button = window.$('<div class="online-prestige online-prestige-watched additional-continue selector" role="button"><strong>▶ Продолжить</strong><span></span></div>');
+                button.css({margin:'0.45em 0 0',padding:'.65em .9em',display:'flex',alignItems:'center'});
+                button.find('strong').css({whiteSpace:'nowrap',marginRight:'1em'});
+                button.find('span').css({overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',minWidth:0});
+                button.on('hover:enter', resume);
+                head.append(button);
+            }
+            var parts = [h.balanser_name || h.balanser];
+            if (h.season) parts.push('Сезон ' + h.season);
+            if (h.episode) parts.push('Серия ' + h.episode);
+            if (h.voice_name) parts.push(h.voice_name);
+            button.find('span').text(parts.filter(Boolean).join(' · '));
+        }
+
+        // Match the season by label, since providers may omit seasons or order them differently.
+        c.parseJsonDate = function (html, selector) {
+            var list = parse.apply(this, arguments);
+            if (selector !== '.videos__item' || !firstSeason || !list.length) return list;
+            var h = history();
+            if (list.some(function (f) { return f.method === 'play' || f.method === 'call'; })) {
+                firstSeason = false;
+                return list;
+            }
+            if (!h || !h.season || list.some(function (f) { return f.similar || f.method !== 'link'; })) return list;
+            firstSeason = false;
+            for (var i = 0; i < list.length; i++) {
+                if (seasonNumber(list[i]) === +h.season) {
+                    c.replaceChoice({season:i});
+                    break;
+                }
+            }
+            return list;
+        };
+        // Keep the action reachable while the list loads and on source errors.
+        if (initialize) c.initialize = function () {
+            var result = initialize.apply(this, arguments);
+            pin();
+            return result;
+        };
+        c.updateWatched = function () {
+            update.apply(this, arguments);
+            pin();
+        };
+        c.reset = function () {
+            generation++;
+            rows = [];
+            lastRow = null;
+            target = null;
+            return reset.apply(this, arguments);
+        };
+        c.draw = function (files, params) {
+            var version = ++generation;
+            rows = [];
+            lastRow = null;
+            source = activeSource();
+            params = params || {};
+            var render = params.onRender;
+            params.onRender = function (file, html) {
+                if (render) render.apply(this, arguments);
+                if (version !== generation || (file.method !== 'call' && file.method !== 'play')) return;
+                var row = {node:html[0],file:file,number:+file.episode || rows.length + 1};
+                rows.push(row);
+                html.on('hover:focus.additionalContinue', function () { lastRow = row; });
+            };
+            return draw.call(this, files, params);
+        };
+        c.getEpisodes = function (season, callback) {
+            var version = generation;
+            return episodes.call(this, season, function (items) {
+                if (version !== generation || c.destroyed) return;
+                callback(items);
+                if (!live() || version !== generation) return;
+                var h = history(), row = find(h);
+                if (target) {
+                    if (target.balanser !== source || !row) return unavailable();
+                    var voice = c.getChoice().voice_name;
+                    if (target.episode && target.voice_name && voice && voice !== target.voice_name &&
+                        voice.slice(0,30) + '...' !== target.voice_name) return unavailable();
+                    clearTimeout(requested);
+                    target = null;
+                    return play(row);
+                }
+                if (!row && !h) {
+                    // Without a shared history entry, prefer the furthest episode with actual progress.
+                    rows.forEach(function (item) {
+                        var t = item.file.timeline;
+                        if (item.file.episode && t && (+t.time > 0 || +t.percent > 0) &&
+                            (!row || item.number > row.number)) row = item;
+                    });
+                }
+                if (row && row.file.episode) focus(row.node);
+            });
+        };
+
+        // Preserve the native controller for left/right, Back and normal list movement.
+        function edges() {
+            var state = app.Controller.enabled();
+            if (!live() || state.name !== 'content' || !state.controller || state.controller.__continueEdges) return;
+            var controller = state.controller, up = controller.up, down = controller.down;
+            controller.__continueEdges = true;
+            controller.up = function () {
+                if (button && rows.length && window.$(rows[0].node).hasClass('focus')) return focus(button[0]);
+                if (button && button.hasClass('focus')) {
+                    var top = c.render().find('.explorer__files-head .selector:visible').not(button).first();
+                    if (top.length) return focus(top[0]);
+                }
+                return up.apply(this, arguments);
+            };
+            controller.down = function () {
+                if (button && button.hasClass('focus') && rows.length) return focus((lastRow || rows[0]).node);
+                if (button && c.render().find('.explorer__files-head .selector.focus').not(button).length)
+                    return focus(button[0]);
+                return down.apply(this, arguments);
+            };
+        }
+        c.start = function () {
+            var result = start.apply(this, arguments);
+            pin();
+            edges();
+            return result;
+        };
+        c.destroy = function () {
+            generation++;
+            target = null;
+            clearTimeout(requested);
+            if (button) button.remove();
+            return destroy.apply(this, arguments);
+        };
+        if (target) {
+            if (target.voice_name && !/\.\.\.$/.test(target.voice_name))
+                c.replaceChoice({voice_name:target.voice_name,voice_url:''}, target.balanser);
+            requested = setTimeout(function () { if (target && live()) unavailable(); }, 30000);
+        }
+    }
+
+    function init() {
+        app = window.Lampa;
+        if (!app || !app.Listener || !app.Activity || !window.$) return setTimeout(init, 300);
+        app.Listener.follow('activity', function (e) {
+            if (e && (e.type === 'init' || e.type === 'create')) install(e.object);
+        });
+        install(app.Activity.active());
+    }
+    init();
+})();
