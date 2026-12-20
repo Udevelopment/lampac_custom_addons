@@ -2,38 +2,19 @@
 (function () {
     'use strict';
     if (window.__additionalContinue) return;
-    window.__additionalContinue = 3;
+    window.__additionalContinue = 4;
     var app, pending;
 
     // Only the built-in player exposes the real media clock.
     var session;
-    function positions() {
-        return app.Storage.cache('additional_continue_seconds', 3000, {});
-    }
-
-    function save(force) {
-        var s = session;
-        if (!s || s.seeking || !s.loaded || (s.data.timeline && s.data.timeline.stop_recording)) return;
-        var now = Date.now();
-        if (!force && now - s.saved < 5000) return;
-        var video = app.PlayerVideo.video();
-        if (!video || !(video.duration > 0) || !isFinite(video.duration)) return;
-        var t = Number(video.currentTime);
-        if (!isFinite(t) || t < 0 || (t === 0 && !s.started)) return;
-        var all = positions();
-        all[s.key] = t;
-        app.Storage.set('additional_continue_seconds', all);
-        s.saved = now;
-    }
-
     function seek() {
         var s = session;
-        if (!s || !s.loaded || !s.seeking || !s.ready) return;
+        if (!s || !s.loaded || !s.ready) return;
         var v = app.PlayerVideo.video(), tl = s.data.timeline;
         if (!v || !(v.duration > 0) || !isFinite(v.duration)) return;
         var seconds = s.seconds != null ? s.seconds : v.duration * s.percent / 100;
         seconds = Math.min(v.duration, Math.max(0, seconds));
-        s.seeking = false;
+        session = null;
         try {
             v.currentTime = seconds;
             if (tl) {
@@ -54,27 +35,25 @@
         if (!player || !player.listener || !video || !video.listener || !video.video) return;
         player.listener.follow('start', function (data) {
             session = null;
-            var tag = data && data.__additionalPosition;
-            if (!tag) return;
-            var tl = data.timeline, exact = tag.resume;
-            tag.resume = false;
-            var seconds = exact ? positions()[tag.key] : null;
-            if (typeof seconds !== 'number') seconds = tl && +tl.time > 0 ? +tl.time : null;
-            var percent = tl && +tl.percent || 0;
-            session = {data:data, key:tag.key, saved:0, seconds:seconds, percent:percent,
-                seeking:exact && (seconds !== null || percent > 0), loaded:false, ready:false};
-            if (session.seeking && tl) {
-                // Suppress Lampa's prompt and its 90% cutoff only for this launch.
-                tl.continued = true;
-                tl.waiting_for_user = true;
-                tl.percent = 0;
-            }
+            if (!data || !data.__additionalResume) return;
+            delete data.__additionalResume;
+            var tl = data.timeline;
+            if (!tl || tl.stop_recording) return;
+            var seconds = +tl.time > 0 && isFinite(tl.time) ? +tl.time : null;
+            var percent = +tl.percent || 0;
+            if (seconds === null && percent <= 0) return;
+            session = {data:data, seconds:seconds, percent:percent, loaded:false, ready:false};
+
+            // Hide the prompt only until Player.ready. Lampa still owns the timeline.
+            tl.continued = true;
+            tl.waiting_for_user = true;
+            tl.percent = 0;
         });
         player.listener.follow('ready', function (data) {
             var s = session;
             if (!s || s.data !== data) return;
             s.ready = true;
-            if (s.seeking && data.timeline) {
+            if (data.timeline) {
                 data.timeline.percent = s.percent;
                 data.timeline.continued = true;
             }
@@ -83,21 +62,14 @@
         video.listener.follow('canplay', function () {
             if (session) { session.loaded = true; seek(); }
         });
-        video.listener.follow('timeupdate', function (e) {
-            if (!session) return;
-            if (session.seeking) return seek();
-            if (e.current > 0) session.started = true;
-            save(false);
-        });
-        video.listener.follow('pause', function () { save(true); });
+        video.listener.follow('timeupdate', seek);
         player.listener.follow('destroy', function () {
-            if (session && session.seeking && session.data.timeline) {
+            if (session && session.data.timeline) {
                 session.data.timeline.percent = session.percent;
                 session.data.timeline.waiting_for_user = false;
             }
             session = null;
         });
-        window.addEventListener('pagehide', function () { save(true); });
     }
 
     function seasonNumber(item) {
@@ -124,18 +96,15 @@
         var build = c.toPlayElement, clicking = false, picked;
         if (build) c.toPlayElement = function (file) {
             var data = build.apply(this, arguments);
-            if (!data) return data;
-            var posKey = key + ':' + (+file.season || 1) + ':' + (+file.episode || 0);
-            Object.defineProperty(data, '__additionalPosition', {
-                value: {key:posKey, resume:picked === file}, configurable:true
-            });
-            if (picked === file) picked = null;
-            // Lampa invokes viewed just before removing the video element.
-            var viewed = data.viewed;
-            data.viewed = function () {
-                if (session && session.data === data) save(true);
-                if (viewed) return viewed.apply(this, arguments);
-            };
+            if (!data || picked !== file) return data;
+            picked = null;
+            // Re-read the same Lampa record even if this catalogue stayed open.
+            var tl = data.timeline;
+            if (tl && tl.hash != null && app.Timeline && app.Timeline.view) {
+                var latest = app.Timeline.view(tl.hash, tl);
+                if (latest) data.timeline = latest;
+            }
+            Object.defineProperty(data, '__additionalResume', {value:true, configurable:true});
             return data;
         };
 
