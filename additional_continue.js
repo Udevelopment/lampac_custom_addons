@@ -2,7 +2,7 @@
 (function () {
     'use strict';
     if (window.__additionalContinue) return;
-    window.__additionalContinue = 1;
+    window.__additionalContinue = 2;
     var app, pending;
 
     function seasonNumber(item) {
@@ -30,7 +30,41 @@
             var a = app.Activity.active();
             return !c.destroyed && a && a.activity === slide;
         }
-        function history() { return target || watched.call(c); }
+        // Lampac's own last-played record is allowed to move backwards.
+        // Store an independent high-water mark with its original source and voice.
+        function progress(next) {
+            var recent = watched.call(c);
+            if (!obj.movie.name && !obj.movie.number_of_seasons) return recent;
+            var db = app.Storage.cache('additional_continue_max', 5000, {});
+            var best = db[key];
+            function consider(h) {
+                if (!h || !(+h.episode > 0)) return;
+                var season = +h.season || 1;
+                if (best && (season < best.season ||
+                    (season === best.season && +h.episode <= best.episode))) return;
+                best = {
+                    season: season, episode: +h.episode,
+                    balanser: h.balanser, balanser_name: h.balanser_name,
+                    voice_name: h.voice_name, voice_id: h.voice_id
+                };
+                if (h === next && h.voice_name && /\.\.\.$/.test(h.voice_name)) {
+                    var voice = c.getChoice().voice_name;
+                    if (voice && voice.slice(0, 30) + '...' === h.voice_name) best.voice_name = voice;
+                }
+            }
+            consider(recent);
+            consider(next);
+            if (best && best !== db[key]) {
+                db[key] = best;
+                app.Storage.set('additional_continue_max', db);
+            }
+            return best || recent;
+        }
+        c.watched = function (entry) {
+            if (entry) progress(entry);
+            return watched.apply(this, arguments);
+        };
+        function history() { return target || progress(); }
         function activeSource() {
             return obj.balanser || app.Storage.get('active_balanser', '') || obj.lampac_custom_select;
         }
@@ -59,7 +93,7 @@
             app.Noty.show('Этот источник, перевод или серия сейчас недоступны');
         }
         function resume() {
-            var h = watched.call(c);
+            var h = progress();
             if (!h || !live() || target) return;
             var row = find(h);
             var choice = c.getChoice();
@@ -73,7 +107,7 @@
 
         function pin() {
             var root = c.render(), head = root.find('.explorer__files-head').first();
-            var h = watched.call(c);
+            var h = progress();
             if (!head.length) return;
             root.find('.online-prestige-watched').not('.additional-continue').remove();
             if (!h || (!h.balanser && !h.episode && !h.voice_name)) return;
@@ -103,12 +137,15 @@
             }
             if (!h || !h.season || list.some(function (f) { return f.similar || f.method !== 'link'; })) return list;
             firstSeason = false;
+            var best = 0, index = -1;
             for (var i = 0; i < list.length; i++) {
-                if (seasonNumber(list[i]) === +h.season) {
-                    c.replaceChoice({season:i});
-                    break;
+                var number = seasonNumber(list[i]);
+                if (number > best && number <= +h.season) {
+                    best = number;
+                    index = i;
                 }
             }
+            if (index >= 0) c.replaceChoice({season:index});
             return list;
         };
         // Keep the action reachable while the list loads and on source errors.
@@ -159,6 +196,16 @@
                     clearTimeout(requested);
                     target = null;
                     return play(row);
+                }
+                // Fall back only for focus. Continue must always play the exact saved episode.
+                if (!row && h && h.episode && rows.length) {
+                    rows.forEach(function (item) {
+                        var s = +item.file.season || 1;
+                        if (!item.file.episode || s > +h.season || (s === +h.season && item.number > +h.episode)) return;
+                        if (!row || s > (+row.file.season || 1) ||
+                            (s === (+row.file.season || 1) && item.number > row.number)) row = item;
+                    });
+                    if (!row) row = rows[0];
                 }
                 if (!row && !h) {
                     // Without a shared history entry, prefer the furthest episode with actual progress.
