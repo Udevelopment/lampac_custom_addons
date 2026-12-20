@@ -2,7 +2,7 @@
 (function () {
     'use strict';
     if (window.__additionalContinue) return;
-    window.__additionalContinue = 4;
+    window.__additionalContinue = 5;
     var app, pending;
 
     // Only the built-in player exposes the real media clock.
@@ -349,9 +349,43 @@
         }
     }
 
+    function installWatchedAction() {
+        var previous = window.lampac_online_context_menu;
+        window.lampac_online_context_menu = {
+            push: function (menu, extra, params) {
+                if (previous && typeof previous.push === 'function') previous.push.apply(previous, arguments);
+                var file = params && params.element;
+                if (!file || !file.timeline || typeof file.mark !== 'function') return;
+                for (var i = 0; i < menu.length; i++) {
+                    if (menu[i].timeclear) {
+                        menu.splice(i, 0, {title:'Отметить просмотренным', additionalWatched:true});
+                        return;
+                    }
+                }
+            },
+            onSelect: function (action, params) {
+                if (!action || !action.additionalWatched) {
+                    if (previous && typeof previous.onSelect === 'function')
+                        return previous.onSelect.apply(previous, arguments);
+                    return;
+                }
+                var file = params.element, tl = file.timeline;
+                var latest = tl.hash != null && app.Timeline.view ? app.Timeline.view(tl.hash, tl) : null;
+                var duration = +(latest && latest.duration) || +tl.duration;
+                // Unplayed entries have no duration. Lampa can seek by percent alone.
+                tl.duration = isFinite(duration) && duration > 0 ? duration : 0;
+                tl.time = tl.duration * 0.95;
+                tl.percent = 95;
+                app.Timeline.update(tl);
+                file.mark();
+            }
+        };
+    }
+
     function init() {
         app = window.Lampa;
         if (!app || !app.Listener || !app.Activity || !window.$) return setTimeout(init, 300);
+        installWatchedAction();
         track();
         app.Listener.follow('activity', function (e) {
             if (e && (e.type === 'init' || e.type === 'create')) install(e.object);
