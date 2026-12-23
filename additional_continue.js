@@ -2,7 +2,7 @@
 (function () {
     'use strict';
     if (window.__additionalContinue) return;
-    window.__additionalContinue = 5;
+    window.__additionalContinue = 6;
     var app, pending;
 
     // Only the built-in player exposes the real media clock.
@@ -81,12 +81,24 @@
         return match ? +match[1] : 0;
     }
 
+    var refreshActive, lastPull = 0;
+    function pull() {
+        if (window.sync_disable || !window.sync_init || document.hidden || Date.now() - lastPull < 1500) return;
+        lastPull = Date.now();
+        app.Listener.send('lampac', {type:'timecode_pullFromServer'});
+        var event = document.createEvent('CustomEvent');
+        event.initCustomEvent('lwsEvent', false, false, {name:'sync_storage', data:'sync_view'});
+        document.dispatchEvent(event);
+    }
+
     function install(obj) {
         var slide = obj && obj.activity, c = slide && slide.component;
         if (!c || obj.component !== 'lampac' || !obj.movie || c.__continueInstalled ||
             !c.watched || !c.getEpisodes || !c.draw || !c.parseJsonDate || !c.render) return;
         c.__continueInstalled = true;
         var key = (obj.movie.name ? 'tv:' : 'movie:') + (obj.movie.id || obj.movie.original_name || obj.movie.original_title);
+        var profile = app.Storage.get('lampac_profile_id', '');
+        var cacheKey = JSON.stringify([app.Storage.get('account_email', ''), profile, key]);
         var rows = [], button, generation = 0, firstSeason = true, source, requested, lastRow;
         var watched = c.watched, parse = c.parseJsonDate, draw = c.draw, episodes = c.getEpisodes;
         var initialize = c.initialize, start = c.start, reset = c.reset, update = c.updateWatched, destroy = c.destroy;
@@ -114,18 +126,26 @@
         }
         // Lampac's own last-played record is allowed to move backwards.
         // Store an independent high-water mark with its original source and voice.
+        var lastScan = 0;
         function progress(next) {
+            if (profile !== app.Storage.get('lampac_profile_id', '') ||
+                cacheKey !== JSON.stringify([app.Storage.get('account_email', ''), profile, key])) return;
             var recent = watched.call(c);
             if (!obj.movie.name && !obj.movie.number_of_seasons) return recent;
             var db = app.Storage.cache('additional_continue_max', 5000, {});
-            var best = db[key];
+            var best = db[cacheKey];
             function consider(h) {
                 if (!h || !(+h.episode > 0)) return;
                 var season = +h.season || 1;
-                if (best && (season < best.season ||
-                    (season === best.season && +h.episode <= best.episode))) return;
+                if (best) {
+                    if (season < best.season) return;
+                    if (season === best.season && +h.episode < best.episode) return;
+                    if (season === best.season && +h.episode === best.episode && h !== next) {
+                        if (!h.balanser || (best.balanser && (+h.acTime || 0) <= (+best.acTime || 0))) return;
+                    }
+                }
                 best = {
-                    season: season, episode: +h.episode,
+                    season: season, episode: +h.episode, acTime: +h.acTime || 0,
                     balanser: h.balanser, balanser_name: h.balanser_name,
                     voice_name: h.voice_name, voice_id: h.voice_id
                 };
@@ -134,17 +154,51 @@
                     if (voice && voice.slice(0, 30) + '...' === h.voice_name) best.voice_name = voice;
                 }
             }
+            if (recent) consider(recent.acMax);
             consider(recent);
             consider(next);
-            if (best && best !== db[key]) {
-                db[key] = best;
+            // Modern Lampa links timecodes to cards, including seasons not loaded yet.
+            if (obj.movie.id && app.Timeline && app.Timeline.filename && app.Timeline.link &&
+                Date.now() - lastScan > 2400) {
+                lastScan = Date.now();
+                var link = app.Timeline.link(obj.movie, 1, 1);
+                var filename = app.Timeline.filename();
+                if (link && link.card && filename) {
+                    var records = app.Storage.get(filename, {}) || {};
+                    Object.keys(records).forEach(function (hash) {
+                        var record = records[hash];
+                        if (record && record.card === link.card && +record.season > 0 &&
+                            (+record.time > 0 || +record.percent > 0))
+                            consider({season:record.season, episode:record.episode});
+                    });
+                }
+            }
+            // Timecode imports are silent. Check real episode hashes even with local history.
+            rows.forEach(function (row) {
+                var f = row.file, t = f.timeline;
+                if (!f.episode || !t || (best && (+f.season || 1) < best.season) ||
+                    (best && (+f.season || 1) === best.season && row.number <= best.episode)) return;
+                if (t.hash != null && app.Timeline && app.Timeline.view)
+                    t = app.Timeline.view(t.hash, t) || t;
+                if (+t.time > 0 || +t.percent > 0) consider({season:f.season, episode:f.episode});
+            });
+            if (best && best !== db[cacheKey]) {
+                db[cacheKey] = best;
                 app.Storage.set('additional_continue_max', db);
             }
             return best || recent;
         }
         c.watched = function (entry) {
-            if (entry) progress(entry);
-            return watched.apply(this, arguments);
+            if (!entry) return watched.apply(this, arguments);
+            entry.acTime = Date.now();
+            var best = progress(entry);
+            if (best && best.episode && best !== entry && (obj.movie.name || obj.movie.number_of_seasons))
+                entry.acMax = best;
+            var result = watched.apply(this, arguments);
+            // Native mark() exports online_view BEFORE writing online_watched_last.
+            if (window.sync_init && !window.sync_disable)
+                app.Storage.listener.send('change', {name:'online_view', value:app.Storage.get('online_view', [])});
+            return result;
         };
         function history() { return target || progress(); }
         function activeSource() {
@@ -184,6 +238,7 @@
             var wrongVoice = h.episode && choice.voice_name && h.voice_name &&
                 choice.voice_name !== h.voice_name && choice.voice_name.slice(0,30) + '...' !== h.voice_name;
             if (row && (!h.balanser || source === h.balanser) && !wrongVoice) return play(row);
+            if (!h.balanser && source) h = Object.assign({}, h, {balanser:source});
             if (!h.balanser || (obj.balanser && obj.balanser !== h.balanser)) return unavailable();
             pending = {key: key, history: h, until: Date.now() + 30000};
             app.Activity.replace({lampac_custom_select: h.balanser, lampac_auto_select: ''});
@@ -203,7 +258,7 @@
                 button.on('hover:enter', resume);
                 head.append(button);
             }
-            var parts = [h.balanser_name || h.balanser];
+            var parts = [h.balanser_name || h.balanser || source || activeSource()];
             if (h.season) parts.push('Сезон ' + h.season);
             if (h.episode) parts.push('Серия ' + h.episode);
             if (h.voice_name) parts.push(h.voice_name);
@@ -276,6 +331,7 @@
                 if (version !== generation || c.destroyed) return;
                 callback(items);
                 if (!live() || version !== generation) return;
+                pin();
                 var h = history(), row = find(h);
                 if (target) {
                     if (target.balanser !== source || !row) return unavailable();
@@ -329,15 +385,29 @@
                 return down.apply(this, arguments);
             };
         }
+        var poll, signature;
+        function refresh() {
+            if (!live() || document.hidden || target || profile !== app.Storage.get('lampac_profile_id', '')) return;
+            var next = JSON.stringify(progress());
+            if (signature !== next) {
+                signature = next;
+                pin();
+            }
+        }
         c.start = function () {
             var result = start.apply(this, arguments);
             pin();
             edges();
+            refreshActive = refresh;
+            clearInterval(poll);
+            poll = setInterval(refresh, 2500);
             return result;
         };
         c.destroy = function () {
             generation++;
             target = null;
+            clearInterval(poll);
+            if (refreshActive === refresh) refreshActive = null;
             clearTimeout(requested);
             if (button) button.remove();
             return destroy.apply(this, arguments);
@@ -387,6 +457,14 @@
         if (!app || !app.Listener || !app.Activity || !window.$) return setTimeout(init, 300);
         installWatchedAction();
         track();
+        document.addEventListener('visibilitychange', pull);
+        window.addEventListener('pageshow', pull);
+        window.addEventListener('online', pull);
+        window.addEventListener('focus', pull);
+        app.Listener.follow('lampac', function (e) {
+            if (e && e.value === 'sync_view' && refreshActive) refreshActive();
+        });
+        setTimeout(pull, 3000);
         app.Listener.follow('activity', function (e) {
             if (e && (e.type === 'init' || e.type === 'create')) install(e.object);
         });
