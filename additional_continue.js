@@ -2,7 +2,7 @@
 (function () {
     'use strict';
     if (window.__additionalContinue) return;
-    window.__additionalContinue = 7;
+    window.__additionalContinue = 8;
     var app, pending;
 
     // Only the built-in player exposes the real media clock.
@@ -91,6 +91,15 @@
         document.dispatchEvent(event);
     }
 
+    var markingOnly = false;
+    function releaseId(url) {
+        var m = /\/pidtor\/(?:serial\/|s)([a-z0-9]{32,64})(?:[/?#]|$)/i.exec(url || '');
+        return m ? m[1].toLowerCase() : '';
+    }
+    function voiceLabel(value) {
+        return /^\s*(неизвестно|unknown)\s*$/i.test(value || '') ? '' : value || '';
+    }
+
     function install(obj) {
         var slide = obj && obj.activity, c = slide && slide.component;
         if (!c || obj.component !== 'lampac' || !obj.movie || c.__continueInstalled ||
@@ -104,6 +113,31 @@
         var initialize = c.initialize, start = c.start, reset = c.reset, update = c.updateWatched, destroy = c.destroy;
         var target = pending && pending.key === key && pending.until > Date.now() ? pending.history : null;
         pending = null;
+
+        var release = '', manual = !!(obj.balanser || obj.lampac_custom_select || obj.lampac_auto_select || obj.similar);
+        if (obj.acRestore) { manual = false; delete obj.acRestore; }
+        var request = c.request, similars = c.similars, opened, redirected = false;
+        if (request) c.request = function (url) {
+            release = releaseId(url);
+            return request.apply(this, arguments);
+        };
+        if (similars && request) c.similars = function (list) {
+            var h = history();
+            if ((target || !manual) && h && h.acRelease && h.balanser === activeSource()) {
+                for (var i = 0; i < list.length; i++) {
+                    if (releaseId(list[i].url) === h.acRelease) {
+                        // Only use URLs from this device's current catalogue.
+                        return c.request(list[i].url);
+                    }
+                }
+            }
+            if (target) {
+                clearTimeout(requested);
+                target = null;
+                app.Noty.show('Выберите раздачу для продолжения');
+            }
+            return similars.apply(this, arguments);
+        };
 
         var build = c.toPlayElement, clicking = false, picked;
         if (build) c.toPlayElement = function (file) {
@@ -186,7 +220,7 @@
                 }
                 best = {season:best.season, episode:best.episode, acTime:+pref.acTime || 0,
                     balanser:pref.balanser, balanser_name:pref.balanser_name,
-                    voice_name:voice, voice_id:pref.voice_id};
+                    voice_name:voiceLabel(voice), voice_id:pref.voice_id, acRelease:pref.acRelease || ''};
             }
             if (best && JSON.stringify(best) !== JSON.stringify(saved)) {
                 db[cacheKey] = best;
@@ -210,6 +244,9 @@
         };
         c.watched = function (entry) {
             if (!entry) return watched.apply(this, arguments);
+            if (markingOnly) return;
+            manual = true;
+            entry.acRelease = /^pidtor/i.test(entry.balanser || '') ? release : '';
             entry.acTime = Date.now();
             var best = progress(entry);
             if (best && best.episode && best !== entry && (obj.movie.name || obj.movie.number_of_seasons))
@@ -257,7 +294,8 @@
             var choice = c.getChoice();
             var wrongVoice = h.episode && choice.voice_name && h.voice_name &&
                 choice.voice_name !== h.voice_name && choice.voice_name.slice(0,30) + '...' !== h.voice_name;
-            if (row && (!h.balanser || source === h.balanser) && !wrongVoice) return play(row);
+            if (row && (!h.balanser || source === h.balanser) && !wrongVoice &&
+                (!h.acRelease || h.acRelease === release)) return play(row);
             if (!h.balanser && source) h = Object.assign({}, h, {balanser:source});
             if (!h.balanser || (obj.balanser && obj.balanser !== h.balanser)) return unavailable();
             pending = {key: key, history: h, until: Date.now() + 30000};
@@ -278,10 +316,11 @@
                 button.on('hover:enter', resume);
                 head.append(button);
             }
-            var parts = [h.balanser_name || h.balanser || source || activeSource()];
+            var label = String(h.balanser_name || h.balanser || source || activeSource() || '').replace(/<[^>]*>/g, '');
+            var parts = [/^pidtor$/i.test(label) ? 'PidTor' : label];
             if (h.season) parts.push('Сезон ' + h.season);
             if (h.episode) parts.push('Серия ' + h.episode);
-            if (h.voice_name) parts.push(h.voice_name);
+            if (voiceLabel(h.voice_name)) parts.push(h.voice_name);
             button.find('span').text(parts.filter(Boolean).join(' · '));
         }
 
@@ -309,7 +348,14 @@
         };
         // Keep the action reachable while the list loads and on source errors.
         if (initialize) c.initialize = function () {
+            opened = history() || {};
+            if (!manual && opened.balanser) {
+                obj.lampac_custom_select = opened.balanser;
+                if (opened.episode && opened.voice_name && !/\.\.\.$/.test(opened.voice_name))
+                    c.replaceChoice({voice_name:opened.voice_name,voice_url:''}, opened.balanser);
+            }
             var result = initialize.apply(this, arguments);
+            if (!manual) setTimeout(function () { if (live()) pull(); }, 0);
             pin();
             return result;
         };
@@ -318,6 +364,8 @@
             pin();
         };
         c.reset = function () {
+            manual = true;
+            release = '';
             generation++;
             rows = [];
             lastRow = null;
@@ -354,7 +402,7 @@
                 pin();
                 var h = history(), row = find(h);
                 if (target) {
-                    if (target.balanser !== source || !row) return unavailable();
+                    if (target.balanser !== source || !row || (target.acRelease && release !== target.acRelease)) return unavailable();
                     var voice = c.getChoice().voice_name;
                     if (target.episode && target.voice_name && voice && voice !== target.voice_name &&
                         voice.slice(0,30) + '...' !== target.voice_name) return unavailable();
@@ -408,7 +456,22 @@
         var poll, signature;
         function refresh() {
             if (!live() || document.hidden || target || profile !== app.Storage.get('lampac_profile_id', '')) return;
-            var next = JSON.stringify(progress());
+            var h = progress(), next = JSON.stringify(h);
+            if (!manual && opened && h && !redirected && h.balanser &&
+                (h.balanser !== opened.balanser || h.acRelease !== opened.acRelease ||
+                 h.season !== opened.season || h.voice_name !== opened.voice_name)) {
+                redirected = true;
+                if (h.episode && h.voice_name && !/\.\.\.$/.test(h.voice_name))
+                    c.replaceChoice({voice_name:h.voice_name,voice_url:''}, h.balanser);
+                // Reopen for navigation only. Only an explicit Continue sets pending.
+                app.Activity.replace({lampac_custom_select:h.balanser, lampac_auto_select:'', acRestore:true});
+                return;
+            }
+            if (!manual && opened && h && h.episode !== opened.episode) {
+                var row = find(h);
+                if (row) focus(row.node);
+                opened = h;
+            }
             if (signature !== next) {
                 signature = next;
                 pin();
@@ -467,7 +530,8 @@
                 tl.time = tl.duration * 0.95;
                 tl.percent = 95;
                 app.Timeline.update(tl);
-                file.mark();
+                markingOnly = true;
+                try { file.mark(); } finally { markingOnly = false; }
             }
         };
     }
