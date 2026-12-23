@@ -2,7 +2,7 @@
 (function () {
     'use strict';
     if (window.__additionalContinue) return;
-    window.__additionalContinue = 6;
+    window.__additionalContinue = 7;
     var app, pending;
 
     // Only the built-in player exposes the real media clock.
@@ -125,7 +125,7 @@
             return !c.destroyed && a && a.activity === slide;
         }
         // Lampac's own last-played record is allowed to move backwards.
-        // Store an independent high-water mark with its original source and voice.
+        // Episode order and playback preferences are independent.
         var lastScan = 0;
         function progress(next) {
             if (profile !== app.Storage.get('lampac_profile_id', '') ||
@@ -133,26 +133,13 @@
             var recent = watched.call(c);
             if (!obj.movie.name && !obj.movie.number_of_seasons) return recent;
             var db = app.Storage.cache('additional_continue_max', 5000, {});
-            var best = db[cacheKey];
+            var saved = db[cacheKey], best = saved;
             function consider(h) {
                 if (!h || !(+h.episode > 0)) return;
                 var season = +h.season || 1;
-                if (best) {
-                    if (season < best.season) return;
-                    if (season === best.season && +h.episode < best.episode) return;
-                    if (season === best.season && +h.episode === best.episode && h !== next) {
-                        if (!h.balanser || (best.balanser && (+h.acTime || 0) <= (+best.acTime || 0))) return;
-                    }
-                }
-                best = {
-                    season: season, episode: +h.episode, acTime: +h.acTime || 0,
-                    balanser: h.balanser, balanser_name: h.balanser_name,
-                    voice_name: h.voice_name, voice_id: h.voice_id
-                };
-                if (h === next && h.voice_name && /\.\.\.$/.test(h.voice_name)) {
-                    var voice = c.getChoice().voice_name;
-                    if (voice && voice.slice(0, 30) + '...' === h.voice_name) best.voice_name = voice;
-                }
+                if (best && (season < best.season ||
+                    (season === best.season && +h.episode <= best.episode))) return;
+                best = {season:season, episode:+h.episode};
             }
             if (recent) consider(recent.acMax);
             consider(recent);
@@ -182,22 +169,55 @@
                     t = app.Timeline.view(t.hash, t) || t;
                 if (+t.time > 0 || +t.percent > 0) consider({season:f.season, episode:f.episode});
             });
-            if (best && best !== db[cacheKey]) {
+            // acMax from v6 may describe a different source than the last play.
+            var pref = saved;
+            if (recent && recent.balanser && (!saved || !saved.balanser ||
+                (+recent.acTime || 0) >= (+saved.acTime || 0))) pref = recent;
+            if (next && next.balanser) pref = next;
+            if (!pref || !pref.balanser) {
+                var last = app.Storage.get('online_last_balanser', {}) || {};
+                if (last[obj.movie.id]) pref = {balanser:last[obj.movie.id]};
+            }
+            if (best && pref && pref.balanser) {
+                var voice = pref.acVoice || pref.voice_name;
+                if (pref === next && voice && /\.\.\.$/.test(voice)) {
+                    var full = c.getChoice(pref.balanser).voice_name;
+                    if (full && full.slice(0, 30) + '...' === voice) voice = full;
+                }
+                best = {season:best.season, episode:best.episode, acTime:+pref.acTime || 0,
+                    balanser:pref.balanser, balanser_name:pref.balanser_name,
+                    voice_name:voice, voice_id:pref.voice_id};
+            }
+            if (best && JSON.stringify(best) !== JSON.stringify(saved)) {
                 db[cacheKey] = best;
                 app.Storage.set('additional_continue_max', db);
             }
             return best || recent;
         }
+        var exportTimer, updateBalanser = c.updateBalanser;
+        function exportHistory() {
+            clearTimeout(exportTimer);
+            exportTimer = null;
+            if (window.sync_init && !window.sync_disable)
+                app.Storage.listener.send('change', {name:'online_view', value:app.Storage.get('online_view', [])});
+        }
+        // Native playback calls mark(), then updateBalanser() in the same turn.
+        // Playlist changes and manual marks may only call mark().
+        if (updateBalanser) c.updateBalanser = function () {
+            var result = updateBalanser.apply(this, arguments);
+            if (exportTimer != null) exportHistory();
+            return result;
+        };
         c.watched = function (entry) {
             if (!entry) return watched.apply(this, arguments);
             entry.acTime = Date.now();
             var best = progress(entry);
             if (best && best.episode && best !== entry && (obj.movie.name || obj.movie.number_of_seasons))
-                entry.acMax = best;
+                entry.acMax = {season:best.season, episode:best.episode};
+            entry.acVoice = (best && best.voice_name) || entry.voice_name || '';
             var result = watched.apply(this, arguments);
-            // Native mark() exports online_view BEFORE writing online_watched_last.
-            if (window.sync_init && !window.sync_disable)
-                app.Storage.listener.send('change', {name:'online_view', value:app.Storage.get('online_view', [])});
+            clearTimeout(exportTimer);
+            exportTimer = setTimeout(exportHistory, 0);
             return result;
         };
         function history() { return target || progress(); }
