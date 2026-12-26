@@ -2,7 +2,7 @@
 (function () {
     'use strict';
     if (window.__additionalContinue) return;
-    window.__additionalContinue = 8;
+    window.__additionalContinue = 9;
     var app, pending;
 
     // Only the built-in player exposes the real media clock.
@@ -273,8 +273,11 @@
             if (!h.episode && rows.length === 1 && !rows[0].file.episode) return rows[0];
         }
         function focus(el) {
-            if (el && live() && app.Controller.enabled().name === 'content')
-                app.Controller.collectionFocus(el, c.render());
+            if (!el || !live() || app.Controller.enabled().name !== 'content') return;
+            // The button may appear after Lampa collected its targets, for example behind
+            // an external player. Lampa silently refuses focus outside that collection.
+            if (app.Controller.collectionAppend) app.Controller.collectionAppend(el);
+            app.Controller.collectionFocus(el, c.render());
         }
         function play(row) {
             if (!live() || !row || !c.render()[0].contains(row.node)) return;
